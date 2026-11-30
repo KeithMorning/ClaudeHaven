@@ -401,20 +401,14 @@ async fn check_network(app: tauri::AppHandle) -> Result<Vec<serde_json::Value>, 
             let running = runtime::run_wsl(&["--list", "--running", "--quiet"])?;
             if !runtime::output_text(&running)
                 .lines()
-                .any(|s| s.trim().eq_ignore_ascii_case("claude-vm"))
+                .any(|s| s.trim().eq_ignore_ascii_case(runtime::active_wsl_distro()))
             {
                 return Err("虚拟环境未运行，无法检查当前连接。".into());
             }
             runtime::sync_diagnostics(&resources)?;
-            let result = runtime::run_wsl(&[
-                "-d",
-                "claude-vm",
-                "-u",
-                "root",
-                "--",
-                "python3",
-                "/opt/scripts/check-network.py",
-            ])?;
+            let result = runtime::run_wsl(&runtime::windows_storage::guest_args(&[
+                "python3", "/opt/scripts/check-network.py",
+            ]))?;
             if !result.status.success() {
                 return Err("网络检查未能完成，请查看运行时日志。".into());
             }
@@ -470,20 +464,24 @@ async fn start_runtime(app: tauri::AppHandle) -> Result<LaunchOutcome, String> {
     {
         let lock = take_runtime_lock()?;
         let config = load_config(app.clone())?;
-        let directory = app
+        let app_data = app
             .path()
             .app_data_dir()
-            .map_err(|e| e.to_string())?
-            .join("runtime");
+            .map_err(|e| e.to_string())?;
+        let directory = runtime::windows_storage::disk_dir(&app_data);
         let resources = runtime_root(&app)?;
         tauri::async_runtime::spawn_blocking(move || {
             let _lock = lock;
             let _bootstrap_lock = bootstrap::controller::lock_for_runtime(&app)?;
+            runtime::windows_migration::require_import(&app_data)?;
             let mut operations = runtime::WslLaunch::new(config, directory, resources);
             let result = runtime::launch_with_progress(&mut operations, |stage| {
                 let _ = app.emit("startup-progress", stage);
             });
             let spawned = operations.was_spawned();
+            if result.is_ok() {
+                runtime::windows_migration::complete(&app_data)?;
+            }
             if let Some(path) = wsl_ready_marker(&app) {
                 if spawned {
                     if let Some(parent) = path.parent() {
@@ -533,15 +531,25 @@ async fn start_runtime(app: tauri::AppHandle) -> Result<LaunchOutcome, String> {
 }
 
 #[tauri::command]
-async fn windows_image_notice() -> Result<Option<String>, String> {
+async fn migrate_windows_image(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(windows)]
     {
-        tauri::async_runtime::spawn_blocking(runtime::windows_image_notice)
-            .await
-            .map_err(|e| e.to_string())?
+        let lock = take_runtime_lock()?;
+        let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        let resources = runtime_root(&app)?;
+        tauri::async_runtime::spawn_blocking(move || {
+            let _lock = lock;
+            let _bootstrap_lock = bootstrap::controller::lock_for_runtime(&app)?;
+            runtime::windows_migration::migrate(&app_data, &resources, |stage| {
+                let _ = app.emit("windows-migration-progress", stage);
+            })
+        }).await.map_err(|e| format!("迁移任务中断：{e}"))?
     }
     #[cfg(not(windows))]
-    Ok(None)
+    {
+        let _ = app;
+        Err("此操作仅适用于 Windows。".into())
+    }
 }
 
 #[tauri::command]
@@ -576,13 +584,15 @@ async fn restore_session(app: tauri::AppHandle) -> Result<(), String> {
             if !runtime::guard_session_running()? {
                 return Err("虚拟环境未运行。".into());
             }
-            runtime::require_supported_windows_image()?;
+            runtime::windows_storage::verify_mounted_image(&resources)?;
             runtime::verify_existing_desktop()?;
             runtime::ensure_clipboard_bridge()?;
             runtime::ensure_guard_running(&resources)?;
             runtime::wait_for_guard()?;
             let config = load_config(app.clone())?;
             runtime::sync_workspace(Path::new(&config.workspace))?;
+            let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+            runtime::windows_migration::complete(&app_data)?;
             Ok(())
         })
         .await
@@ -697,6 +707,7 @@ async fn reset_system(_app: tauri::AppHandle, confirmation: String) -> Result<()
     #[cfg(windows)]
     {
         let lock = take_runtime_lock()?;
+        let app_data = _app.path().app_data_dir().map_err(|e| e.to_string())?;
         tauri::async_runtime::spawn_blocking(move || {
             let _lock = lock;
             runtime::shutdown(&mut runtime::WslStop)?;
@@ -705,20 +716,23 @@ async fn reset_system(_app: tauri::AppHandle, confirmation: String) -> Result<()
             let text = runtime::output_text(&registered);
             if !registered.status.success() {
                 if bootstrap::state::wsl_list_reports_no_distributions(&text) {
-                    return Ok(());
+                    return runtime::windows_migration::retire(&app_data);
                 }
                 return Err(format!("无法检查虚拟环境：{text}"));
             }
             if !text
                 .lines()
-                .any(|line| line.trim().eq_ignore_ascii_case("claude-vm"))
+                .any(|line| line.trim().eq_ignore_ascii_case(runtime::active_wsl_distro()))
             {
-                return Ok(());
+                return runtime::windows_migration::retire(&app_data);
             }
-            let output = runtime::run_wsl(&["--unregister", "claude-vm"])
+            if !runtime::windows_storage::disk_dir(&app_data).join("ext4.vhdx").is_file() {
+                return Err("无法确认该发行版属于 Claude Haven，未重置数据盘。".into());
+            }
+            let output = runtime::run_wsl(&["--unregister", runtime::active_wsl_distro()])
                 .map_err(|e| format!("无法删除虚拟环境：{e}"))?;
             if output.status.success() {
-                Ok(())
+                runtime::windows_migration::retire(&app_data)
             } else {
                 Err(format!(
                     "删除虚拟环境失败：{}",
@@ -829,7 +843,7 @@ async fn set_host_tools(app: tauri::AppHandle, enabled: bool) -> Result<HostTool
 
 #[cfg(windows)]
 fn wsl_ready_marker(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
-    app.path().app_data_dir().ok().map(|p| p.join("bootstrap").join("runtime-verified-v1"))
+    app.path().app_data_dir().ok().map(|p| p.join("bootstrap").join("runtime-split-verified-v1"))
 }
 
 #[tauri::command]
@@ -841,7 +855,7 @@ async fn runtime_status(app: tauri::AppHandle) -> RuntimeStatus {
             && !previous_bootstrap.has_failed_runtime_probe()
             && wsl_ready_marker(&app).is_some_and(|p| p.is_file()) {
             runtime::run_wsl(&["--list", "--quiet"]).ok().filter(|o| o.status.success())
-                .map(|o| runtime::output_text(&o).lines().any(|line| line.trim().eq_ignore_ascii_case("claude-vm")))
+                .map(|o| runtime::output_text(&o).lines().any(|line| line.trim().eq_ignore_ascii_case(runtime::active_wsl_distro())))
                 .unwrap_or(false)
         } else { false };
         let host = if cached_registered { None } else { bootstrap::probe::probe_host().ok() };
@@ -851,16 +865,18 @@ async fn runtime_status(app: tauri::AppHandle) -> RuntimeStatus {
                 let _ = bootstrap::controller::clear_resolved_runtime_probe(&app, &previous_bootstrap);
             }
         }
-        let registered = cached_registered || host
-            .as_ref()
-            .is_some_and(|probe| probe.distro("claude-vm").is_some());
+        let registered = cached_registered || host.as_ref().is_some_and(|probe| {
+            probe.distro(runtime::active_wsl_distro()).is_some()
+                || (probe.can_initialize() && app.path().app_data_dir().ok()
+                    .is_some_and(|path| runtime::windows_migration::pending(&path).unwrap_or(false)))
+        });
         let status = !previous_bootstrap.reboot_required
             && (cached_registered || host.as_ref().is_some_and(|probe| probe.can_initialize()));
         let session_running = runtime::run_wsl(&["--list", "--running", "--quiet"])
             .map(|o| {
                 let text = bootstrap::decode_windows_output(&o.stdout);
                 text.lines()
-                    .any(|line| line.trim().eq_ignore_ascii_case("claude-vm"))
+                    .any(|line| line.trim().eq_ignore_ascii_case(runtime::active_wsl_distro()))
             })
             .unwrap_or(false);
         let desktop = std::net::TcpStream::connect_timeout(
@@ -869,7 +885,7 @@ async fn runtime_status(app: tauri::AppHandle) -> RuntimeStatus {
         )
         .is_ok();
         let ready = runtime_root(&app).is_ok_and(|resources| {
-            resources.join("rootfs.tar.gz").is_file()
+            runtime::windows_storage::resources_ready(&resources)
                 && resources.join("assets").is_dir()
                 && runtime::script_manifest(&resources.join("scripts")).is_ok()
         });
@@ -964,6 +980,7 @@ fn main() {
         .setup(|app| {
             use tauri::menu::{Menu, MenuItem};
             use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+            #[cfg(windows)]
             let open = MenuItem::with_id(app, "open", "打开 Claude Haven", true, None::<&str>)?;
             let exit = MenuItem::with_id(app, "quit", "退出并停止环境", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &exit])?;
@@ -1023,7 +1040,7 @@ fn main() {
             restore_session,
             stop_runtime,
             reset_system,
-            windows_image_notice,
+            migrate_windows_image,
             guard_status,
             clipboard_read_text,
             clipboard_write_text

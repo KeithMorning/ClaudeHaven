@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a minimal amd64 WSL probe from Ubuntu's installed system utilities.
+# Build the minimal WSL distribution used to start the Windows system image.
 # Usage: bash probe-wsl-bootstrap.sh OUTPUT.tar.gz
 set -euo pipefail
 
@@ -13,7 +13,7 @@ trap 'rm -rf -- "$root"' EXIT
 mkdir -p -- "$root"/{bin,sbin,etc,dev,proc,sys,run,var/tmp,root,tmp,mnt}
 chmod 1777 "$root"/{tmp,var/tmp}
 
-for command in bash busybox findmnt mount umount losetup chroot; do
+for command in bash busybox findmnt mount umount losetup chroot flock tar; do
     executable=$(command -v "$command")
     install -m 755 "$executable" "$root/bin/$command"
     while read -r library; do
@@ -25,11 +25,13 @@ for command in bash busybox findmnt mount umount losetup chroot; do
     ')
 done
 ln -s bash "$root/bin/sh"
-for applet in cat chmod du id mkdir mktemp realpath rm stat uname; do
+for applet in cat chmod cp du id mkdir mktemp mv realpath rm stat sync touch true uname; do
     ln -s busybox "$root/bin/$applet"
 done
+install -D -m 755 "$(dirname "$0")/windows/boot.sh" "$root/bin/haven-boot"
+install -D -m 755 "$(dirname "$0")/windows/exec.sh" "$root/bin/haven-exec"
 printf 'root:x:0:0:root:/root:/bin/bash\n' > "$root/etc/passwd"
 printf 'root:x:0:\n' > "$root/etc/group"
-printf '[automount]\nenabled=true\nroot=/mnt/\n[interop]\nappendWindowsPath=false\n' > "$root/etc/wsl.conf"
+printf '[automount]\nenabled=true\nroot=/mnt/\noptions="metadata,umask=22,fmask=11"\n[interop]\nenabled=true\nappendWindowsPath=false\n' > "$root/etc/wsl.conf"
 tar --numeric-owner --owner=0 --group=0 -czf "$output" -C "$root" .
 stat -c '%s bytes %n' -- "$output"

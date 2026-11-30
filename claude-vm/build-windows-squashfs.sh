@@ -28,6 +28,33 @@ trap cleanup EXIT
 mkdir -- "$root"
 tar --numeric-owner --xattrs --xattrs-include='*' -xzf "$archive" -C "$root"
 
+expected_version=$(sed -nE 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$here/../claude-tauri/package.json")
+if [[ ! -s $root/etc/claude-haven-image-version ]] ||
+   [[ $(cat "$root/etc/claude-haven-image-version") != "$expected_version" ]] ||
+   ! diff -qr "$here/vm/scripts" "$root/opt/scripts" ||
+   ! diff -qr "$here/vm/config" "$root/opt/config" ||
+   ! cmp -s "$here/vm/assets/wallpaper/claude-haven.png" "$root/opt/wall/source.png"; then
+    echo 'Windows RootFS is out of date. Rebuild it from the current source with claude-vm/build-rootfs.sh.' >&2
+    exit 1
+fi
+if ! chroot "$root" /usr/bin/python3 -B -c '
+import runpy
+import sys
+
+sys.path.insert(0, "/opt/scripts")
+for script in ("haven-terminal.py", "haven-files.py"):
+    module = script.removesuffix(".py").replace("-", "_")
+    runpy.run_path("/opt/scripts/" + script, run_name=module)
+'; then
+    echo 'Windows RootFS lacks the GTK/VTE dependencies for Terminal, Claude Code or Files.' >&2
+    exit 1
+fi
+terminal_font=$(chroot "$root" /usr/bin/fc-match -f '%{family}' 'JetBrains Mono:style=Medium')
+if [[ $terminal_font != *"JetBrains Mono"* ]]; then
+    echo "Windows RootFS lacks JetBrains Mono. Fontconfig selected: $terminal_font" >&2
+    exit 1
+fi
+
 # Use the build environment's resolver only while installing build dependencies.
 resolver="$root/etc/resolv.conf"
 if [[ -e $resolver || -L $resolver ]]; then mv -- "$resolver" "$work/resolv.conf"; fi

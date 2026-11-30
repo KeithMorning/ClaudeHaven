@@ -773,18 +773,6 @@ async function loadConfig() {
   }
 }
 
-function showWindowsImageNotice(message) {
-  const note = $('windowsImageMessage');
-  note.textContent = message || '';
-  note.hidden = !message;
-  $('windowsImageWarning').hidden = !message;
-}
-
-$('windowsImageWarning').addEventListener('click', () => {
-  switchPage('system');
-  $('openReset').focus();
-});
-
 function connectDesktop() {
   sessionStarted = true;
   renderPendingSettings();
@@ -803,11 +791,6 @@ function connectDesktop() {
   invalidateCheck();
   $('backgroundCheck').hidden = false;
   const generation = statusGeneration;
-  if (latestRuntimePlatform === 'windows') {
-    void invoke('windows_image_notice').then((message) => {
-      if (sessionStarted && generation === statusGeneration) showWindowsImageNotice(message);
-    }).catch(() => {});
-  }
   void refreshGuard().then(() => {
     if (sessionStarted && generation === statusGeneration && lastGuardState === 'guarded') void runNetworkCheck();
   });
@@ -884,6 +867,7 @@ async function startSession() {
     $('desktopFrame').hidden = true;
     $('desktopFrame').src = 'about:blank';
     $('stageContent').hidden = false;
+    if (showWindowsMigration(error)) return;
     $('stageTitle').textContent = '无法完成启动';
     $('stageDescription').textContent = String(error);
     $('installNote').textContent = $('stopRuntime').hidden ? '请检查配置后重试。' : '环境已部分启动，可尝试停止环境后重试。';
@@ -893,6 +877,45 @@ async function startSession() {
     unlisten();
     runtimeInFlight = false;
   }
+}
+
+function showWindowsMigration(error) {
+  if (!String(error).includes('WSL_IMAGE_MIGRATION_REQUIRED')) return false;
+  $('stageTitle').textContent = '迁移旧版虚拟环境';
+  $('stageDescription').textContent = '首次升级到独立数据盘，需要导入主目录文件、Claude Code 历史、Chrome 书签和输入法词库。';
+  $('installNote').textContent = '迁移完成后会保留旧系统盘，宿主机共享工作区也会继续使用。';
+  $('startRuntime').dataset.action = 'migrate-windows';
+  $('startRuntime').textContent = '迁移资料并升级 ↗';
+  $('startRuntime').disabled = false;
+  return true;
+}
+
+async function migrateWindowsImage() {
+  if (runtimeInFlight) return;
+  runtimeInFlight = true;
+  $('startRuntime').disabled = true;
+  $('stageTitle').textContent = '正在迁移用户资料';
+  $('installNote').textContent = '请保持应用打开。';
+  let unlisten = () => {};
+  try {
+    unlisten = await window.__TAURI__.event.listen('windows-migration-progress', ({ payload }) => {
+      $('stageDescription').textContent = payload;
+    });
+    await invoke('migrate_windows_image');
+  } catch (error) {
+    $('stageTitle').textContent = '迁移未完成';
+    $('stageDescription').textContent = String(error);
+    $('installNote').textContent = '旧系统盘仍保留，可以重试迁移。';
+    $('startRuntime').textContent = '重试迁移 ↗';
+    $('startRuntime').disabled = false;
+    return;
+  } finally {
+    unlisten();
+    runtimeInFlight = false;
+  }
+  stoppedByUser = false;
+  autoStartDone = false;
+  await refreshStatus(true);
 }
 
 function triggerAutoStart(status, manual) {
@@ -964,6 +987,7 @@ async function refreshStatus(manual = false) {
         connectDesktop();
       } catch (error) {
         $('startupOverlay').hidden = true;
+        if (showWindowsMigration(error)) return;
         let latest = null;
         try { latest = await invoke('runtime_status'); } catch (_) { /* keep the explicit recovery error */ }
         if (latest && !latest.session_running) {
@@ -1001,6 +1025,10 @@ async function refreshStatus(manual = false) {
 
 $('refresh').addEventListener('click', () => { void refreshStatus(); });
 $('startRuntime').addEventListener('click', () => {
+  if ($('startRuntime').dataset.action === 'migrate-windows') {
+    void migrateWindowsImage();
+    return;
+  }
   if ($('startRuntime').dataset.action === 'network-settings') {
     switchPage('system');
     return;
@@ -1017,7 +1045,6 @@ $('stopRuntime').addEventListener('click', async () => {
   try {
     await invoke('stop_runtime');
     sessionStarted = false;
-    showWindowsImageNotice(null);
     activeRuntimeConfig = null;
     renderPendingSettings();
     autoStartDone = true;
@@ -1049,7 +1076,9 @@ function syncPowerButton() {
   const power = $('powerRuntime');
   const stop = $('stopRuntime');
   const running = !stop.hidden;
-  const label = running ? '停止环境' : $('startRuntime').dataset.action === 'network-settings' ? '前往网络设置' : '启动环境';
+  const action = $('startRuntime').dataset.action;
+  const label = running ? '停止环境' : action === 'network-settings' ? '前往网络设置'
+    : action === 'migrate-windows' ? '迁移资料并升级' : '启动环境';
   power.setAttribute('aria-label', label);
   power.title = label;
   power.classList.toggle('running', running);
@@ -1186,7 +1215,6 @@ $('confirmReset').addEventListener('click', async () => {
   try {
     await invoke('reset_system', { confirmation: 'RESET_CLAUDE_ENVIRONMENT' });
     sessionStarted = false;
-    showWindowsImageNotice(null);
     activeRuntimeConfig = null;
     renderPendingSettings();
     stoppedByUser = true;

@@ -1,0 +1,11 @@
+{
+  "bundle": {
+    "windows": { "nsis": { "installerHooks": "windows/installer-hooks.nsh" } },
+    "resources": {
+      "../runtime/windows/bootstrap.tar.gz": "runtime/windows/bootstrap.tar.gz",
+      "../runtime/windows/boot.sh": "runtime/windows/boot.sh",
+      "../runtime/windows/system.squashfs": "runtime/windows/system.squashfs",
+      "../runtime/windows/image.json": "runtime/windows/image.json"
+    }
+  }
+}

@@ -154,6 +154,7 @@ pub fn probe_host() -> Result<HostProbe, String> {
 #[cfg(windows)]
 pub fn probe_host() -> Result<HostProbe, String> {
     let windows = powershell_snapshot()?;
+    let active_name = crate::runtime::active_wsl_distro();
     let version = crate::runtime::run_wsl(&["--version"]);
     let wsl_version_text = version
         .as_ref()
@@ -183,7 +184,7 @@ pub fn probe_host() -> Result<HostProbe, String> {
 
     let claude = distros
         .iter()
-        .find(|distro| distro.name.eq_ignore_ascii_case("claude-vm"));
+        .find(|distro| distro.name.eq_ignore_ascii_case(active_name));
     let running = crate::runtime::run_wsl(&["--list", "--running", "--quiet"])
         .ok()
         .filter(|output| output.status.success())
@@ -194,7 +195,7 @@ pub fn probe_host() -> Result<HostProbe, String> {
             .lines()
             .any(|line| line.trim().eq_ignore_ascii_case(name))
     };
-    let claude_is_running = is_running("claude-vm");
+    let claude_is_running = is_running(active_name);
     let claude_probe_ok = claude.is_some_and(|distro| {
         if !claude_is_running {
             return false;
@@ -208,7 +209,7 @@ pub fn probe_host() -> Result<HostProbe, String> {
         && !claude_probe_ok;
     let other_wsl2_running = distros.iter().any(|distro| {
         distro.wsl_version == Some(2)
-            && !distro.name.eq_ignore_ascii_case("claude-vm")
+            && !distro.name.eq_ignore_ascii_case(active_name)
             && is_running(&distro.name)
     });
     let status = crate::runtime::run_wsl(&["--status"]).is_ok_and(|output| output.status.success());

@@ -86,7 +86,7 @@ Follow the in-app steps to configure WSL2. If Windows asks you to restart, resta
 
 **The Windows desktop still looks old after an upgrade**
 
-An upgrade keeps the existing WSL system disk. The app now requires an image version marker, so system disks created by earlier releases need to be rebuilt. Back up any virtual machine files you want to keep, then go to **System Settings → Reset system**. The next start imports the bundled image. Resetting clears files, sign-in state and software inside the virtual machine. The shared host workspace is kept.
+Windows updates load the new read-only system image and reuse the existing data disk when its format is compatible. When upgrading from the earlier single-disk layout, choose **Migrate data and upgrade** in the workbench. Claude Haven imports projects and documents from the virtual machine's home directories, local Claude Code history, Chrome bookmarks, and the Rime user dictionary. Migrated files are under **Documents → Previous environment** in the virtual machine. The old disk is kept as a backup and the host workspace stays in place. Sign in again after the one-time import.
 
 **The first launch is taking a while**
 

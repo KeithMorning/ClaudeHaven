@@ -10,7 +10,6 @@
       "minimumSystemVersion": "13.0"
     },
     "resources": {
-      "../runtime/rootfs.tar.gz": null,
       "../runtime/native/kernel.tar.xz": "runtime/native/kernel.tar.xz",
       "../runtime/native/initrd": "runtime/native/initrd",
       "../runtime/native/system.squashfs": "runtime/native/system.squashfs",

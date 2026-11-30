@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Claude Haven",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "identifier": "com.claudevm.workspace",
   "build": { "frontendDist": "../ui" },
   "app": {
@@ -15,7 +15,6 @@
     "icon": ["icons/icon.ico"],
     "windows": { "nsis": { "compression": "lzma", "installerIcon": "icons/icon.ico", "uninstallerIcon": "icons/icon.ico" } },
     "resources": {
-      "../runtime/rootfs.tar.gz": "runtime/rootfs.tar.gz",
       "../runtime/scripts/": "runtime/scripts/",
       "../runtime/assets/": "runtime/assets/"
     }

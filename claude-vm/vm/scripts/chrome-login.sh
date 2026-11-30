@@ -50,7 +50,9 @@ if [ "$#" -eq 0 ]; then
 fi
 
 chrome_guest_flags=()
-if [ -d /var/lib/haven-data ]; then
+if [ "${HAVEN_SPLIT_WSL:-0}" = 1 ]; then
+  chrome_guest_flags=(--disk-cache-dir=/tmp/claude-haven-chrome-cache)
+elif [ -d /var/lib/haven-data ]; then
   chrome_guest_flags=(--use-gl=angle --use-angle=swiftshader --disk-cache-dir=/tmp/claude-haven-chrome-cache)
 fi
 

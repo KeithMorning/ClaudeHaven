@@ -82,9 +82,14 @@ class HavenTerminal(Gtk.Application):
                             GLib.idle_add(clip_rounded_window, widget,
                                           widget.get_allocated_width(),
                                           widget.get_allocated_height()))
-        monitor = Gdk.Display.get_default().get_primary_monitor().get_geometry()
-        self.window.set_default_size(min(1460, monitor.width - 64),
-                                     min(850, monitor.height - 122))
+        display = self.window.get_display()
+        monitor = display.get_primary_monitor() or display.get_monitor(0)
+        if monitor:
+            bounds = monitor.get_geometry()
+            self.window.set_default_size(min(1460, bounds.width - 64),
+                                         min(850, bounds.height - 122))
+        else:
+            self.window.set_default_size(1120, 700)
         self.window.set_position(Gtk.WindowPosition.CENTER)
         self.window.set_size_request(680, 420)
         visual = self.window.get_screen().get_rgba_visual()

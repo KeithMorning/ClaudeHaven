@@ -4,7 +4,7 @@
 
 ## Windows x64 开发
 
-需要 Windows x64、Node.js、Rust MSVC 工具链、C++ Build Tools、WebView2 和 WSL2。开发时需要用下方镜像构建脚本生成带版本标记的 `rootfs.tar.gz`。该文件不提交到 Git。
+需要 Windows x64、Node.js、Rust MSVC 工具链、C++ Build Tools、WebView2 和 WSL 2。开发时需要用下方镜像构建脚本生成 Windows 运行时资源。这些产物不提交到 Git。
 
 ```powershell
 git clone https://github.com/KeithMorning/ClaudeVM.git
@@ -12,7 +12,7 @@ cd ClaudeVM\claude-tauri
 npm install
 ```
 
-将 `rootfs.tar.gz` 放入 `claude-tauri\runtime\`，然后启动开发版：
+确认 `claude-tauri\runtime\windows\` 中有 `bootstrap.tar.gz`、`system.squashfs`、`boot.sh` 和 `image.json`，然后启动开发版：
 
 ```powershell
 npm run dev
@@ -24,7 +24,7 @@ npm run dev
 npm run build
 ```
 
-程序会保留已有的 `claude-vm` WSL 发行版。关闭窗口会将应用收进系统托盘；从托盘退出才会停止环境。
+程序会保留已有的 `claude-vm` WSL 发行版，并在工作台提供一次性迁移。安装新版前请先从托盘退出，让运行时释放系统镜像。
 
 ## macOS Intel 与 Apple Silicon 开发
 
@@ -57,9 +57,11 @@ npm run package:macos
 
 ```bash
 bash claude-vm/build-rootfs.sh
+sudo apt-get install -y squashfs-tools busybox
+sudo bash claude-vm/windows/build-image.sh claude-tauri/runtime/rootfs.tar.gz claude-tauri/runtime/windows
 ```
 
-脚本默认将镜像写入 `claude-tauri/runtime/rootfs.tar.gz`，也可以传入构建上下文和输出路径。Mac 使用与宿主芯片匹配的独立镜像，生成方式见 [macOS 开发工具链](macos-development.md)。
+Windows 安装包携带 SquashFS、引导归档和镜像清单。`rootfs.tar.gz` 是构建中间产物。压缩镜像前会校验 RootFS 的版本、桌面脚本与配置、GTK/VTE 和 JetBrains Mono。修改镜像依赖或桌面资源后，请重新执行两步镜像构建再打包。Mac 使用与宿主芯片匹配的独立镜像，生成方式见 [macOS 开发工具链](macos-development.md)。
 
 ## 项目目录
 

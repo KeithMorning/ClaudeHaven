@@ -57,6 +57,18 @@ const ASSETS = [
 ];
 
 function main() {
+  if (process.platform === 'win32' && process.argv.includes('--bundle')) {
+    let manifest;
+    try {
+      manifest = JSON.parse(fs.readFileSync(path.resolve(here, '..', 'runtime', 'windows', 'image.json'), 'utf8'));
+    } catch {
+      // The build-image step provides the manifest.
+    }
+    if (manifest?.desktop_profile !== 1) {
+      console.error('[sync-runtime] Windows 镜像未经当前桌面依赖检查。请运行 claude-vm/build-rootfs.sh 和 claude-vm/windows/build-image.sh 后再打包。');
+      process.exit(1);
+    }
+  }
   if (!fs.existsSync(SRC)) {
     console.error(`[sync-scripts] 找不到源目录：${SRC}`);
     process.exit(1);
@@ -89,7 +101,8 @@ function main() {
     if (!fs.existsSync(s)) { console.warn(`[sync-scripts] 缺少资源 ${from}`); continue; }
     const d = path.join(ASSET_DST, to);
     // The Mac system image already contains the Rime dictionary and fonts.
-    if (process.platform === 'darwin' && (to.startsWith('fonts/') || to === 'rime/wanxiang-pure.zip')) {
+    if ((process.platform === 'darwin' || process.platform === 'win32') &&
+        (to.startsWith('fonts/') || to === 'rime/wanxiang-pure.zip')) {
       fs.rmSync(d, { force: true });
       continue;
     }

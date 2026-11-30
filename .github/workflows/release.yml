@@ -32,10 +32,15 @@ jobs:
       - uses: docker/setup-buildx-action@v3
       - name: Build x64 root filesystem
         run: bash claude-vm/build-rootfs.sh
+      - name: Pack Windows system image and WSL bootstrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y squashfs-tools busybox
+          sudo bash claude-vm/windows/build-image.sh claude-tauri/runtime/rootfs.tar.gz claude-tauri/runtime/windows
       - uses: actions/upload-artifact@v4
         with:
           name: windows-rootfs
-          path: claude-tauri/runtime/rootfs.tar.gz
+          path: claude-tauri/runtime/windows/
           if-no-files-found: error
           retention-days: 1
 
@@ -55,7 +60,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: windows-rootfs
-          path: claude-tauri/runtime
+          path: claude-tauri/runtime/windows
       - name: Install JavaScript dependencies
         run: npm ci
         working-directory: claude-tauri

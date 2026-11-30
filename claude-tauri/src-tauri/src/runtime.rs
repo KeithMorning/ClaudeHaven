@@ -10,6 +10,13 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
+#[cfg(windows)]
+pub(crate) mod windows_migration;
+#[cfg(windows)]
+pub(crate) mod windows_storage;
+#[cfg(windows)]
+pub(crate) use windows_storage::active_wsl_distro;
+
 /// Quote a single POSIX shell argument, including embedded apostrophes.
 pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
@@ -273,49 +280,13 @@ pub(crate) fn guard_session_running() -> Result<bool, String> {
     }
     Ok(text
         .lines()
-        .any(|line| line.trim().eq_ignore_ascii_case("claude-vm")))
+        .any(|line| line.trim().eq_ignore_ascii_case(active_wsl_distro())))
 }
 
 #[cfg(windows)]
 fn wsl_exe_path() -> PathBuf {
     let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     PathBuf::from(system_root).join("System32").join("wsl.exe")
-}
-
-#[cfg(windows)]
-fn windows_image_version() -> Result<Option<String>, String> {
-    let result = run_wsl_bounded(
-        &[
-            "-d", "claude-vm", "-u", "root", "--exec", "/bin/sh", "-c",
-            "if [ -r /etc/claude-haven-image-version ]; then cat /etc/claude-haven-image-version; fi",
-        ],
-        std::time::Duration::from_secs(4),
-    )?;
-    if !result.status.success() {
-        return Err(wsl2_probe_error("无法读取虚拟环境镜像版本", &result));
-    }
-    let version = crate::bootstrap::decode_windows_output(&result.stdout);
-    let version = version.trim();
-    Ok((!version.is_empty() && version != "unversioned").then(|| version.to_owned()))
-}
-
-#[cfg(windows)]
-pub(crate) fn require_supported_windows_image() -> Result<(), String> {
-    if windows_image_version()?.is_none() {
-        return Err("当前 WSL 系统盘来自旧版，与此版本不兼容。请先备份虚拟机内的文件，再到「系统设置 → 重置系统」，然后重新启动以导入新版镜像。".into());
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-pub(crate) fn windows_image_notice() -> Result<Option<String>, String> {
-    if !guard_session_running()? {
-        return Ok(None);
-    }
-    let expected = env!("CARGO_PKG_VERSION");
-    Ok(windows_image_version()?.filter(|version| version != expected).map(|version| {
-        format!("当前 WSL 环境来自 {version} 镜像，本安装包版本为 {expected}。")
-    }))
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -341,10 +312,10 @@ fn wsl2_probe_error(stage: &str, output: &std::process::Output) -> String {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn guest_script(script: &str) -> Result<String, String> {
+pub(crate) fn guest_script(script: &str) -> Result<String, String> {
     let encoded = bash_command(script);
     #[cfg(windows)]
-    let result = run_wsl(&["-d", "claude-vm", "-u", "root", "--", "bash", "-c", &encoded])?;
+    let result = run_wsl(&windows_storage::guest_args(&["bash", "-c", &encoded]))?;
     #[cfg(target_os = "macos")]
     let result = macos::exec(&["bash", "-c", &encoded])?;
     if !result.status.success() {
@@ -357,13 +328,28 @@ fn guest_script(script: &str) -> Result<String, String> {
         .to_owned())
 }
 
+#[cfg(windows)]
+fn guest_script_bounded(script: &str, limit: std::time::Duration) -> Result<String, String> {
+    let encoded = bash_command(script);
+    let result = run_wsl_bounded(
+        &windows_storage::guest_args(&["bash", "-c", &encoded]),
+        limit,
+    )?;
+    if !result.status.success() {
+        return Err(format!("虚拟环境操作失败：{}", output_text(&result)));
+    }
+    Ok(crate::bootstrap::decode_windows_output(&result.stdout)
+        .trim()
+        .to_owned())
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 fn guard_script(script: &str) -> Result<String, String> {
     #[cfg(windows)]
     {
         let encoded = bash_command(script);
         let result = run_wsl_bounded(
-            &["-d", "claude-vm", "-u", "root", "--", "bash", "-c", &encoded],
+            &windows_storage::guest_args(&["bash", "-c", &encoded]),
             std::time::Duration::from_secs(5),
         )?;
         if !result.status.success() {
@@ -670,7 +656,7 @@ impl LaunchOperations for WslLaunch {
         guest_path(Path::new(&self.config.workspace))?;
         guest_path(Path::new(&self.config.yaml_path))?;
         let root = &self.runtime_root;
-        if !root.join("rootfs.tar.gz").is_file() || !root.join("assets").is_dir() {
+        if !windows_storage::resources_ready(root) || !root.join("assets").is_dir() {
             return Err("运行时资源不完整。".into());
         }
         self.manifest = script_manifest(&root.join("scripts"))?;
@@ -691,7 +677,6 @@ impl LaunchOperations for WslLaunch {
         for name in [
             "novnc/desktop.html",
             "novnc/novnc-1.7.0.tgz",
-            "rime/wanxiang-pure.zip",
         ] {
             if !self.asset_files.contains_key(name) {
                 return Err(format!("缺少必需的运行时资源：{name}"));
@@ -706,9 +691,8 @@ impl LaunchOperations for WslLaunch {
         if !running.status.success() && !wsl_list_reports_no_distributions(&text) {
             return Err("无法确认已有 WSL 会话状态，已中止启动。".into());
         }
-        if text
-            .lines()
-            .any(|s| s.trim().eq_ignore_ascii_case("claude-vm"))
+        if text.lines().any(|s| s.trim().eq_ignore_ascii_case(active_wsl_distro()))
+            && windows_storage::image_is_mounted()?
         {
             let idle = guest_script("set -eu\n! test -f /run/claude-vm/ready\n! pgrep -x Xtigervnc >/dev/null\n! pgrep -x mihomo >/dev/null\n! pgrep -x fcitx5 >/dev/null\n! pgrep -x chrome >/dev/null\n! pgrep -f '[w]ebsockify --web=' >/dev/null\n! test -s /run/claude-vm/net-guard.pid\nprintf IDLE\n");
             if !idle.is_ok_and(|result| result.contains("IDLE")) {
@@ -725,52 +709,8 @@ impl LaunchOperations for WslLaunch {
     }
 
     fn ensure_runtime(&mut self) -> Result<(), String> {
-        let list = run_wsl(&["--list", "--verbose"])?;
-        let text = output_text(&list);
-        let distros = if list.status.success() {
-            crate::bootstrap::state::parse_distro_list(&text)
-        } else if wsl_list_reports_no_distributions(&text) {
-            Vec::new()
-        } else {
-            return Err(wsl2_probe_error("无法确认 WSL 发行版状态", &list));
-        };
-        if let Some(distro) = distros
-            .iter()
-            .find(|distro| distro.name.eq_ignore_ascii_case("claude-vm"))
-        {
-            match distro.wsl_version {
-                Some(2) => {
-                    let probe = run_wsl(&["-d", "claude-vm", "--exec", "/bin/true"])?;
-                    if probe.status.success() {
-                        return require_supported_windows_image();
-                    }
-                    return Err(wsl2_probe_error("claude-vm 已注册为 WSL 2，但最小启动探针失败", &probe));
-                }
-                Some(1) => return Err("claude-vm 已注册为 WSL 1。为保护其中数据，Claude Haven 不会自动转换或覆盖；请先备份后修复运行时。".into()),
-                _ => return Err("无法确认 claude-vm 的 WSL 架构版本；未修改现有发行版。".into()),
-            }
-        }
-        std::fs::create_dir_all(&self.data_dir).map_err(|e| format!("无法创建运行时目录：{e}"))?;
-        let dir = self.data_dir.to_str().ok_or("运行时目录无效。")?;
-        let root = self.runtime_root.join("rootfs.tar.gz");
-        let image = root.to_str().ok_or("运行时镜像路径无效。")?;
-        let imported = run_wsl(&["--import", "claude-vm", dir, image, "--version", "2"])?;
-        if imported.status.success() {
-            let probe = run_wsl(&["-d", "claude-vm", "--exec", "/bin/true"])?;
-            if probe.status.success() {
-                if windows_image_version()?.is_none() {
-                    return Err("安装包内的 Windows 镜像缺少版本标记。请安装包含新版镜像的安装包，再重置系统并重新启动。".into());
-                }
-                Ok(())
-            } else {
-                Err(wsl2_probe_error(
-                    "claude-vm 已导入，但 WSL 2 最小启动探针失败",
-                    &probe,
-                ))
-            }
-        } else {
-            Err(wsl2_probe_error("导入虚拟环境失败", &imported))
-        }
+        windows_storage::ensure_distro(&self.runtime_root, &self.data_dir)?;
+        windows_storage::mount_image(&self.runtime_root)
     }
 
     fn sync_verified_resources(&mut self) -> Result<(), String> {
@@ -815,10 +755,12 @@ impl LaunchOperations for WslLaunch {
             "NET_GUARD=strict".into(),
             "NET_GUARD_STRICT_REGION=1".into(),
             "INPUT_METHOD=rime".into(),
+            "HAVEN_PREINSTALLED_INPUT=1".into(),
+            "HAVEN_SPLIT_WSL=1".into(),
             "NOVNC_PORT=6080".into(),
         ];
         Command::new(wsl_exe_path())
-            .args(["-d", "claude-vm", "-u", "root", "--", "env"])
+            .args(windows_storage::guest_args(&["env"]))
             .args(env)
             .arg("/opt/scripts/entrypoint.sh")
             .creation_flags(0x08000000)
@@ -860,7 +802,10 @@ pub struct WslStop;
 #[cfg(windows)]
 impl StopOperations for WslStop {
     fn is_running(&mut self) -> Result<bool, String> {
-        let running = run_wsl(&["--list", "--running", "--quiet"])?;
+        let running = run_wsl_bounded(
+            &["--list", "--running", "--quiet"],
+            std::time::Duration::from_secs(8),
+        )?;
         if !running.status.success() {
             if wsl_list_reports_no_distributions(&output_text(&running)) {
                 return Ok(false);
@@ -869,23 +814,21 @@ impl StopOperations for WslStop {
         }
         Ok(output_text(&running)
             .lines()
-            .any(|s| s.trim().eq_ignore_ascii_case("claude-vm")))
+            .any(|s| s.trim().eq_ignore_ascii_case(active_wsl_distro())))
     }
     fn restore_network(&mut self) -> Result<(), String> {
+        if !windows_storage::image_is_mounted()? { return Ok(()); }
+        if guest_script_bounded("test ! -e /run/claude-vm/net-guard.orig && test ! -e /run/claude-vm/tun-ready && test ! -s /run/claude-vm/net-guard.pid && ! pgrep -x mihomo >/dev/null", std::time::Duration::from_secs(8)).is_ok() {
+            return Ok(());
+        }
         // Stop the watchdog before unlocking, or it can immediately re-lock
         // the route while shutdown is trying to restore it.
-        guest_script("set -eu\nif test -s /run/claude-vm/net-guard.pid; then p=$(cat /run/claude-vm/net-guard.pid); case \"$p\" in *[!0-9]*|'') exit 1;; esac; if kill -0 \"$p\" 2>/dev/null; then tr '\\0' ' ' < /proc/\"$p\"/cmdline | grep -q 'net-guard.sh' || exit 1; kill \"$p\"; fi; fi\n")?;
-        let result = run_wsl(&[
-            "-d",
-            "claude-vm",
-            "-u",
-            "root",
-            "--",
-            "python3",
-            "/opt/scripts/net-guard.py",
-            "unlock",
-        ])?;
-        let text = String::from_utf8_lossy(&result.stdout).replace('\0', "");
+        guest_script_bounded("set -eu\nif test -s /run/claude-vm/net-guard.pid; then p=$(cat /run/claude-vm/net-guard.pid); case \"$p\" in *[!0-9]*|'') exit 1;; esac; if kill -0 \"$p\" 2>/dev/null; then tr '\\0' ' ' < /proc/\"$p\"/cmdline | grep -q 'net-guard.sh' || exit 1; kill \"$p\"; fi; fi\n", std::time::Duration::from_secs(8))?;
+        let result = run_wsl_bounded(
+            &windows_storage::guest_args(&["python3", "/opt/scripts/net-guard.py", "unlock"]),
+            std::time::Duration::from_secs(15),
+        )?;
+        let text = crate::bootstrap::decode_windows_output(&result.stdout);
         let unlocked = text
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -897,7 +840,10 @@ impl StopOperations for WslStop {
         }
     }
     fn can_terminate_without_restore(&mut self) -> Result<bool, String> {
-        let running = run_wsl(&["--list", "--running", "--quiet"])?;
+        let running = run_wsl_bounded(
+            &["--list", "--running", "--quiet"],
+            std::time::Duration::from_secs(8),
+        )?;
         if !running.status.success() {
             return Ok(false);
         }
@@ -907,13 +853,16 @@ impl StopOperations for WslStop {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
-        if names.len() != 1 || !names[0].eq_ignore_ascii_case("claude-vm") {
+        if names.len() != 1 || !names[0].eq_ignore_ascii_case(active_wsl_distro()) {
             return Ok(false);
         }
-        Ok(guest_script("test ! -e /run/claude-vm/net-guard.orig").is_ok())
+        Ok(guest_script_bounded("test ! -e /run/claude-vm/net-guard.orig", std::time::Duration::from_secs(8)).is_ok())
     }
     fn terminate(&mut self) -> Result<(), String> {
-        let result = run_wsl(&["--terminate", "claude-vm"])?;
+        let result = run_wsl_bounded(
+            &["--terminate", active_wsl_distro()],
+            std::time::Duration::from_secs(20),
+        )?;
         if result.status.success() {
             Ok(())
         } else {
@@ -1141,7 +1090,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    #[ignore = "requires an installed claude-vm WSL distribution and writes only an isolated /tmp directory"]
+    #[ignore = "requires a mounted Haven system image; writes only an isolated /tmp directory"]
     fn wsl_sync_copies_and_verifies_real_runtime_files() {
         let root = development_runtime();
         let scripts = guest_path(&root.join("scripts")).unwrap();
@@ -1165,16 +1114,7 @@ mod tests {
             shell_quote(&scratch)
         );
         let command = bash_command(&protected);
-        let result = run_wsl(&[
-            "-d",
-            "claude-vm",
-            "-u",
-            "root",
-            "--",
-            "bash",
-            "-c",
-            &command,
-        ])
+        let result = run_wsl(&windows_storage::guest_args(&["bash", "-c", &command]))
         .unwrap();
         assert!(result.status.success(), "{}", output_text(&result));
         assert!(output_text(&result)
@@ -1187,7 +1127,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    #[ignore = "requires an installed claude-vm WSL distribution and writes only an isolated /tmp directory"]
+    #[ignore = "requires a mounted Haven system image; writes only an isolated /tmp directory"]
     fn wsl_sync_rejects_mismatched_script_hash() {
         let root = development_runtime();
         let scripts = guest_path(&root.join("scripts")).unwrap();
@@ -1211,16 +1151,7 @@ mod tests {
             shell_quote(&scratch)
         );
         let command = bash_command(&protected);
-        let result = run_wsl(&[
-            "-d",
-            "claude-vm",
-            "-u",
-            "root",
-            "--",
-            "bash",
-            "-c",
-            &command,
-        ])
+        let result = run_wsl(&windows_storage::guest_args(&["bash", "-c", &command]))
         .unwrap();
         assert!(!result.status.success());
         assert!(!output_text(&result)
@@ -1254,7 +1185,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    #[ignore = "stops the currently running claude-vm session"]
+    #[ignore = "stops the currently running Claude Haven session"]
     fn wsl_stop_existing_session_with_missing_route_record() {
         let mut ops = WslStop;
         assert!(ops.is_running().unwrap());
@@ -1271,7 +1202,8 @@ mod tests {
     #[ignore = "starts and stops the existing WSL desktop using local configuration"]
     fn wsl_launch_and_safe_shutdown_with_existing_configuration() {
         let appdata = std::env::var_os("APPDATA").expect("APPDATA");
-        let old_dir = PathBuf::from(appdata).join("claude-desktop");
+        let appdata = PathBuf::from(appdata);
+        let old_dir = appdata.join("claude-desktop");
         let raw = std::fs::read(old_dir.join("config.json")).expect("existing configuration");
         let old: serde_json::Value = serde_json::from_slice(&raw).expect("valid configuration");
         let field = |key: &str| {
@@ -1293,7 +1225,9 @@ mod tests {
         .ok()
         .and_then(|data| serde_json::from_slice(&data).ok())
         .unwrap_or(legacy);
-        let mut operations = WslLaunch::new(config, old_dir.join("runtime"), development_runtime());
+        let data = appdata.join("com.claudevm.workspace");
+        windows_migration::require_import(&data).expect("legacy migration completed or not needed");
+        let mut operations = WslLaunch::new(config, windows_storage::disk_dir(&data), development_runtime());
         let started = (|| {
             macro_rules! timed {
                 ($name:literal, $step:expr) => {{
