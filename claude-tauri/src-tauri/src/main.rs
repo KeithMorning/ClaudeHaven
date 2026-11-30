@@ -983,7 +983,10 @@ fn main() {
             #[cfg(windows)]
             let open = MenuItem::with_id(app, "open", "打开 Claude Haven", true, None::<&str>)?;
             let exit = MenuItem::with_id(app, "quit", "退出并停止环境", true, None::<&str>)?;
+            #[cfg(windows)]
             let menu = Menu::with_items(app, &[&open, &exit])?;
+            #[cfg(not(windows))]
+            let menu = Menu::with_items(app, &[&exit])?;
             let icon = app.default_window_icon().ok_or("应用图标不可用")?.clone();
             TrayIconBuilder::new()
                 .icon(icon)
