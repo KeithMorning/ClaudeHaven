@@ -37,6 +37,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y squashfs-tools busybox
           sudo bash claude-vm/windows/build-image.sh claude-tauri/runtime/rootfs.tar.gz claude-tauri/runtime/windows
+      - name: Make the system image readable by the artifact uploader
+        run: sudo chown -R "$(id -u):$(id -g)" claude-tauri/runtime/windows
       - uses: actions/upload-artifact@v4
         with:
           name: windows-rootfs
