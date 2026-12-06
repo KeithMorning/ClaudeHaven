@@ -207,6 +207,11 @@ jobs:
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
           else
+            notes=(--generate-notes)
+            notes_file="docs/releases/$RELEASE_TAG.md"
+            if [[ -f "$notes_file" ]]; then
+              notes=(--notes-file "$notes_file")
+            fi
             gh release create "$RELEASE_TAG" "${assets[@]}" \
-              --title "Claude Haven $RELEASE_TAG" --generate-notes --target "$TARGET_SHA"
+              --title "Claude Haven $RELEASE_TAG" "${notes[@]}" --target "$TARGET_SHA"
           fi

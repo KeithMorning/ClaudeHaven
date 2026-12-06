@@ -9,6 +9,27 @@ report_startup() {
 }
 report_startup network
 
+# Warm the compressed image while the network and desktop initialize. These
+# processes only load code into the reclaimable cache and open no windows.
+if mountpoint -q /var/lib/haven-data; then
+  nice -n 15 python3 -B -c '
+import runpy
+import sys
+
+sys.path.insert(0, "/opt/scripts")
+for module in ("haven-terminal", "haven-files"):
+    runpy.run_path(f"/opt/scripts/{module}.py", run_name=module.replace("-", "_"))
+' >/dev/null 2>&1 &
+  if [ -r /opt/google/chrome/chrome ]; then
+    (
+      cd /opt/google/chrome || exit 0
+      shopt -s nullglob
+      exec nice -n 15 cat -- chrome *.pak icudtl.dat *snapshot*.bin \
+        libEGL.so libGLESv2.so libvk_swiftshader.so
+    ) >/dev/null 2>&1 &
+  fi
+fi
+
 # WSL 导入后不继承镜像 ENV。Node 和 Claude Code 的入口统一在 /usr/local/bin。
 export PATH="/usr/local/bin:$PATH"
 if ! command -v claude >/dev/null 2>&1; then
@@ -678,18 +699,6 @@ chmod 644 /opt/config/runtime-env
 # 就绪标记：客户端主要靠 6080 端口判活，这里再写一份明确信号。
 mkdir -p /run/claude-vm
 printf '%s\n' "$DISPLAY_MODE" > /run/claude-vm/ready
-
-# On the native Mac VM, read Chrome's startup files out of SquashFS into
-# the guest's page cache. Do this once in the background at low CPU priority.
-# The cache is reclaimable and warming it does not open Chrome or its profile.
-if mountpoint -q /var/lib/haven-data && [ -r /opt/google/chrome/chrome ]; then
-  (
-    cd /opt/google/chrome || exit 0
-    shopt -s nullglob
-    exec nice -n 15 cat -- chrome *.pak icudtl.dat *snapshot*.bin \
-      libEGL.so libGLESv2.so libvk_swiftshader.so
-  ) >/dev/null 2>&1 &
-fi
 
 echo "[claude-vm] 就绪（串流桌面）。noVNC: ${NOVNC_BIND:-127.0.0.1}:${NOVNC_PORT:-6080}"
 echo "[claude-vm] 工作区已挂载到 /workspace"

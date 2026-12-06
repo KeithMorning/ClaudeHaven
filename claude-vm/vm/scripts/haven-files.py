@@ -5,6 +5,7 @@ import os
 import shutil
 import sys
 from pathlib import Path
+from threading import Thread
 
 import gi
 
@@ -70,19 +71,25 @@ class HavenFiles(Gtk.Application):
         self.list_mode = False
         self.monitor = None
         self.refresh_source = 0
+        self.render_source = 0
+        self.directory_request = None
+        self.reading_directory = False
+        self.disk_usage = None
         self.copied_paths = []
         self.cut_paths = False
+        self.pasting = False
 
     def do_command_line(self, command_line):
         args = [a.decode() if isinstance(a, bytes) else a
                 for a in command_line.get_arguments()]
+        target = Path(args[1]) if len(args) > 1 else self.current
         if self.window is None:
             self.build_window()
-        self.navigate(Path(args[1]) if len(args) > 1 else self.current)
         self.window.show_all()
         if not self.search_visible:
             self.search_entry.hide()
         self.window.present()
+        self.navigate(target)
         return 0
 
     def build_window(self):
@@ -240,38 +247,91 @@ class HavenFiles(Gtk.Application):
         parent.pack_start(button, False, False, 0)
         return button
 
-    def navigate(self, target, record=True):
+    def navigate(self, target, action="open"):
         try:
             target = Path(os.path.abspath(target.expanduser()))
-            if not target.is_dir():
-                raise NotADirectoryError(str(target))
         except (OSError, RuntimeError) as error:
             self.error(str(error))
             return
-        if record and target != self.current:
-            self.back.append(self.current)
-            self.forward.clear()
-        self.current = target
+        self.directory_request = (target, action)
+        self.count_label.set_text(f"Opening {target.name or target}…")
+        self.start_directory_read()
+
+    def refresh(self):
+        if self.directory_request is None:
+            self.navigate(self.current, "refresh")
+
+    def start_directory_read(self):
+        if self.reading_directory or self.directory_request is None:
+            return
+        self.reading_directory = True
+        Thread(target=self.read_directory, args=(self.directory_request,), daemon=True).start()
+
+    def read_directory(self, request):
+        target, _ = request
+        try:
+            with os.scandir(target) as iterator:
+                entries = []
+                for item in iterator:
+                    try:
+                        entries.append((Path(item.path), item.is_dir()))
+                    except FileNotFoundError:
+                        continue
+        except OSError as error:
+            GLib.idle_add(self.finish_directory_read, request, None, None, str(error))
+            return
+        entries.sort(key=lambda item: (not item[1], item[0].name.casefold(), item[0].name))
+        try:
+            usage = shutil.disk_usage(target)
+        except OSError:
+            usage = None
+        GLib.idle_add(self.finish_directory_read, request, entries, usage, None)
+
+    def finish_directory_read(self, request, entries, usage, error):
+        self.reading_directory = False
+        if self.window is None:
+            return
+        if request is not self.directory_request:
+            self.start_directory_read()
+            return
+        self.directory_request = None
+        if error is not None:
+            self.location.set_text(str(self.current))
+            self.count_label.set_text("Could not open folder")
+            self.error(error)
+            return
+        target, action = request
+        changed = target != self.current
+        if changed:
+            if action == "back":
+                self.back.pop()
+                self.forward.append(self.current)
+            elif action == "forward":
+                self.forward.pop()
+                self.back.append(self.current)
+            else:
+                self.back.append(self.current)
+                self.forward.clear()
+            self.current = target
+            self.search_entry.set_text("")
         self.location.set_text(str(target))
         self.title_label.set_text(target.name or str(target))
         self.window.set_title(target.name or str(target))
         self.back_button.set_sensitive(bool(self.back))
         self.forward_button.set_sensitive(bool(self.forward))
-        self.search_entry.set_text("")
-        self.refresh()
-
-    def refresh(self):
-        try:
-            with os.scandir(self.current) as iterator:
-                self.entries = [(Path(item.path), item.is_dir()) for item in iterator]
-        except OSError as error:
-            self.entries = []
-            self.error(str(error))
-        self.entries.sort(key=lambda item: (not item[1], item[0].name.casefold()))
+        self.entries = entries
+        self.disk_usage = usage
         self.hidden_count = sum(path.name.startswith(".") for path, _ in self.entries)
-        self.render()
+        self.render(preserve_selection=not changed)
+        if changed or self.monitor is None:
+            self.watch_directory()
+
+    def watch_directory(self):
         if self.monitor:
             self.monitor.cancel()
+        if self.refresh_source:
+            GLib.source_remove(self.refresh_source)
+            self.refresh_source = 0
         try:
             self.monitor = Gio.File.new_for_path(str(self.current)).monitor_directory(
                 Gio.FileMonitorFlags.NONE, None)
@@ -288,7 +348,12 @@ class HavenFiles(Gtk.Application):
         self.refresh()
         return False
 
-    def render(self):
+    def render(self, preserve_selection=True):
+        if self.render_source:
+            GLib.source_remove(self.render_source)
+            self.render_source = 0
+        selected = ({child.file_path for child in self.flow.get_selected_children()}
+                    if preserve_selection else set())
         for child in self.flow.get_children():
             self.flow.remove(child)
         query = self.search_entry.get_text().casefold()
@@ -300,7 +365,26 @@ class HavenFiles(Gtk.Application):
         icon_size = 22 if self.list_mode else 44
         folder = GdkPixbuf.Pixbuf.new_from_file_at_scale(
             "/opt/icons/folder.png", icon_size, icon_size, True)
-        for path, is_dir in visible:
+        pending = iter(visible)
+        self.render_source = GLib.idle_add(self.render_batch, pending, folder, icon_size, selected)
+        shown = len(visible)
+        self.count_label.set_text(f"▱   {shown} items ({self.hidden_count} hidden)"
+                                  if shown or self.hidden_count
+                                  else ("No matching files" if query else "This folder is empty"))
+        if self.disk_usage:
+            usage = self.disk_usage
+            self.space_label.set_text(f"◉   Free space: {human_size(usage.free)}  "
+                                      f"(Total: {human_size(usage.total)})")
+        else:
+            self.space_label.set_text("")
+
+    def render_batch(self, pending, folder, icon_size, selected):
+        for _ in range(64):
+            item = next(pending, None)
+            if item is None:
+                self.render_source = 0
+                return False
+            path, is_dir = item
             tile = Gtk.Box(orientation=(Gtk.Orientation.HORIZONTAL if self.list_mode
                                         else Gtk.Orientation.VERTICAL),
                            spacing=8 if self.list_mode else 3)
@@ -325,15 +409,10 @@ class HavenFiles(Gtk.Application):
             child.add(tile)
             child.connect("button-press-event", self.on_child_click)
             self.flow.add(child)
-        self.flow.show_all()
-        shown = len(visible)
-        self.count_label.set_text(f"▱   {shown} items ({self.hidden_count} hidden)")
-        try:
-            usage = shutil.disk_usage(self.current)
-            self.space_label.set_text(f"◉   Free space: {human_size(usage.free)}  "
-                                      f"(Total: {human_size(usage.total)})")
-        except OSError:
-            self.space_label.set_text("")
+            child.show_all()
+            if path in selected:
+                self.flow.select_child(child)
+        return True
 
     def open_child(self, _flow, child):
         path = child.file_path
@@ -347,7 +426,9 @@ class HavenFiles(Gtk.Application):
 
     def on_child_click(self, child, event):
         if event.button == 3:
-            self.flow.select_child(child)
+            if not child.is_selected():
+                self.flow.unselect_all()
+                self.flow.select_child(child)
             self.show_item_menu(child.file_path, event)
             return True
         return False
@@ -422,7 +503,7 @@ class HavenFiles(Gtk.Application):
         name = self.ask_name("Rename", path.name)
         if name and name != path.name:
             target = path.with_name(name)
-            if target.exists():
+            if os.path.lexists(target):
                 self.error("A file with that name already exists.")
                 return
             try:
@@ -447,30 +528,52 @@ class HavenFiles(Gtk.Application):
 
     def paste(self):
         sources = self.copied_paths
-        if not sources:
+        if not sources or self.pasting:
             return
-        cut = self.cut_paths
-        failed = False
+        self.pasting = True
+        self.hold()
+        self.count_label.set_text("Moving files…" if self.cut_paths else "Copying files…")
+        Thread(target=self.transfer_files, args=(sources, self.cut_paths, self.current),
+               daemon=True).start()
+
+    def transfer_files(self, sources, cut, destination):
+        failures = []
+        moved = set()
         for source in sources:
-            target = self.current / source.name
-            if target.exists() or (source.is_dir() and source in target.parents):
-                self.error(f"A file with this name already exists: {target.name}")
-                failed = True
-                continue
+            target = destination / source.name
             try:
+                if os.path.lexists(target):
+                    raise FileExistsError(f"A file with this name already exists: {target.name}")
+                is_directory = not source.is_symlink() and source.is_dir()
+                if is_directory and destination.resolve().is_relative_to(source.resolve()):
+                    raise ValueError("A folder cannot be pasted into itself.")
                 if cut:
                     shutil.move(str(source), str(target))
-                elif source.is_dir():
+                    moved.add(source)
+                elif is_directory:
                     shutil.copytree(source, target, symlinks=True)
                 else:
                     shutil.copy2(source, target, follow_symlinks=False)
-            except OSError as error:
-                self.error(str(error))
-                failed = True
-        if cut and not failed:
-            self.copied_paths = []
-            self.cut_paths = False
-        self.refresh()
+            except (OSError, RuntimeError, ValueError) as error:
+                failures.append(f"{source.name}: {error}")
+        GLib.idle_add(self.finish_paste, sources, moved, failures)
+
+    def finish_paste(self, sources, moved, failures):
+        try:
+            self.pasting = False
+            if moved and self.copied_paths is sources:
+                self.copied_paths = [source for source in sources if source not in moved]
+                self.cut_paths = bool(self.copied_paths)
+            if self.window is None:
+                return
+            self.refresh()
+            if failures:
+                detail = "\n".join(failures[:6])
+                if len(failures) > 6:
+                    detail += f"\n… and {len(failures) - 6} more"
+                self.error(detail)
+        finally:
+            self.release()
 
     def error(self, message):
         dialog = Gtk.MessageDialog(transient_for=self.window, modal=True,
@@ -480,19 +583,16 @@ class HavenFiles(Gtk.Application):
         dialog.destroy()
 
     def on_location_activate(self, entry):
-        self.navigate(Path(entry.get_text()))
+        if entry.get_text():
+            self.navigate(self.current / Path(entry.get_text()).expanduser())
 
     def go_back(self, *_args):
         if self.back:
-            target = self.back.pop()
-            self.forward.append(self.current)
-            self.navigate(target, record=False)
+            self.navigate(self.back[-1], "back")
 
     def go_forward(self, *_args):
         if self.forward:
-            target = self.forward.pop()
-            self.back.append(self.current)
-            self.navigate(target, record=False)
+            self.navigate(self.forward[-1], "forward")
 
     def go_up(self, *_args):
         self.navigate(self.current.parent)
@@ -520,7 +620,7 @@ class HavenFiles(Gtk.Application):
         alt = bool(event.state & Gdk.ModifierType.MOD1_MASK)
         key = Gdk.keyval_name(event.keyval).lower()
         if isinstance(self.window.get_focus(), Gtk.Entry) and not (
-                control and key in ("l", "f")):
+                (control and key in ("l", "f")) or (key == "escape" and self.search_visible)):
             return False
         if control and key == "l":
             self.location.grab_focus()
@@ -530,6 +630,9 @@ class HavenFiles(Gtk.Application):
                 self.toggle_search()
             else:
                 self.search_entry.grab_focus()
+        elif key == "escape" and self.search_visible:
+            self.toggle_search()
+            self.flow.grab_focus()
         elif control and key == "n":
             self.new_folder()
         elif control and key == "c":
@@ -548,7 +651,7 @@ class HavenFiles(Gtk.Application):
             self.go_up()
         elif key == "f5":
             self.refresh()
-        elif key == "f2" and self.flow.get_selected_children():
+        elif key == "f2" and len(self.flow.get_selected_children()) == 1:
             self.rename(self.flow.get_selected_children()[0].file_path)
         elif key == "delete" and self.flow.get_selected_children():
             self.trash(self.flow.get_selected_children()[0].file_path)
@@ -567,8 +670,15 @@ class HavenFiles(Gtk.Application):
             self.window.maximize()
 
     def on_destroy(self, *_args):
+        self.window = None
+        self.directory_request = None
+        for source in (self.refresh_source, self.render_source):
+            if source:
+                GLib.source_remove(source)
+        self.refresh_source = self.render_source = 0
         if self.monitor:
             self.monitor.cancel()
+            self.monitor = None
 
 
 if __name__ == "__main__":

@@ -137,13 +137,37 @@ patch:
 YAML
   )
   if [ -f "$RIME_DIR/wanxiang_pure.dict.yaml" ]; then
-    _existing_patch=
-    [ ! -f "$_schema_custom" ] || _existing_patch=$(cat "$_schema_custom")
-    if [ ! -e "$_schema_custom" ] || [ "$_existing_patch" = "$_previous_patch" ] ||
-      [ "$_existing_patch" = "$_learning_patch" ]; then
-      {
-        printf '%s\n' "$_learning_patch"
-        cat <<'YAML'
+    # Rank common characters across pages using Wanxiang's frequencies.
+    # The normal translator still handles phrases, learning and rarer entries.
+    python3 - "$RIME_DIR" <<'PY'
+from collections import defaultdict
+from pathlib import Path
+import re
+import sys
+import unicodedata
+
+rime = Path(sys.argv[1])
+frequencies = defaultdict(dict)
+for line in (rime / "dicts/zi.pro.dict.yaml").read_text(encoding="utf-8").splitlines():
+    fields = line.split("\t")
+    if len(fields) != 3:
+        continue
+    text, code, weight = fields
+    syllable, separator, _ = code.partition(";")
+    if len(text) != 1 or not separator or not weight.isdecimal() or int(weight) < 100:
+        continue
+    syllable = unicodedata.normalize("NFC", syllable).translate(str.maketrans("ǖǘǚǜü", "vvvvv"))
+    pinyin = "".join(c for c in unicodedata.normalize("NFD", syllable) if not unicodedata.combining(c))
+    if re.fullmatch("[a-z]+", pinyin):
+        weights = frequencies[pinyin]
+        weights[text] = max(weights.get(text, 0), int(weight))
+with (rime / "haven_common.txt").open("w", encoding="utf-8") as output:
+    for pinyin, weights in sorted(frequencies.items()):
+        ranked = sorted(weights, key=lambda text: (-weights[text], text))
+        for rank, text in enumerate(ranked):
+            output.write(f"{text}\t{pinyin}\t{len(ranked) - rank}\n")
+PY
+    _simplified_patch=$(cat <<'YAML'
   # 替换词库原有的简繁切换项。没有 states 的选项只负责初始化，
   # 不出现在方案菜单里。
   "switches/@4":
@@ -160,6 +184,26 @@ YAML
   # 万象 Pure v18.1.8 的最后两个绑定是简繁切换快捷键。
   "key_binder/bindings/@10": null
   "key_binder/bindings/@9": null
+YAML
+    )
+    _existing_patch=
+    [ ! -f "$_schema_custom" ] || _existing_patch=$(cat "$_schema_custom")
+    _previous_simplified_patch=$(printf '%s\n%s' "$_learning_patch" "$_simplified_patch")
+    if [ ! -e "$_schema_custom" ] || [ "$_existing_patch" = "$_previous_patch" ] ||
+      [ "$_existing_patch" = "$_learning_patch" ] ||
+      [ "$_existing_patch" = "$_previous_simplified_patch" ]; then
+      {
+        printf '%s\n' "$_previous_simplified_patch"
+        cat <<'YAML'
+  "engine/translators/+":
+    - table_translator@haven_common
+  haven_common:
+    dictionary: ""
+    user_dict: haven_common
+    db_class: stabledb
+    enable_completion: false
+    enable_sentence: false
+    initial_quality: 4
 YAML
       } > "$_schema_custom"
     fi

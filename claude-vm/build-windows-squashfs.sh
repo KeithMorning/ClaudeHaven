@@ -82,6 +82,7 @@ chroot "$root" rime_deployer --build "$rime" /usr/share/rime-data
 for type in table prism reverse; do
     test -s "$root$rime/build/wanxiang_pure.$type.bin"
 done
+bash "$here/check-rime-image.sh" "$root"
 # Match the macOS layout. The compiled table replaces the large static sources.
 find "$root$rime" -type f -name '*.dict.yaml' -delete
 rm -f -- "$root/opt/assets/rime/wanxiang-pure.zip" "$root/tmp/haven-rime-setup.sh"

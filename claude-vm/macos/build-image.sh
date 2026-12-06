@@ -51,6 +51,7 @@ rime_dir=/root/.local/share/fcitx5/rime
 chroot "$root" /usr/bin/rime_deployer --build "$rime_dir" /usr/share/rime-data
 test -s "$root$rime_dir/build/wanxiang_pure.prism.bin"
 test -s "$root$rime_dir/build/wanxiang_pure.table.bin"
+bash "$here/../check-rime-image.sh" "$root"
 rm -f "$root/tmp/haven-rime-setup.sh" "$root/opt/assets/rime/wanxiang-pure.zip"
 umount "$root/proc"
 umount "$root/dev"

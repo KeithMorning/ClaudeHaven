@@ -19,15 +19,34 @@ test('运行时脚本与资源从唯一源同步且逐字节一致', () => {
     ['config/novnc/desktop.html', 'novnc/desktop.html'],
     ['assets/novnc-1.7.0.tgz', 'novnc/novnc-1.7.0.tgz'],
     ['assets/rime/wanxiang-pure.zip', 'rime/wanxiang-pure.zip'],
-  ]) assert.deepEqual(fs.readFileSync(path.join(runtime, 'assets', target)), fs.readFileSync(path.join(vm, source)), source);
+  ]) {
+    const bundled = path.join(runtime, 'assets', target);
+    if (target === 'rime/wanxiang-pure.zip' && ['win32', 'darwin'].includes(process.platform)) {
+      // Packaged guests already carry the compiled Rime dictionary.
+      assert.equal(fs.existsSync(bundled), false);
+    } else {
+      assert.deepEqual(fs.readFileSync(bundled), fs.readFileSync(path.join(vm, source)), source);
+    }
+  }
 });
 
 test('Tauri 打包配置包含虚拟机镜像与运行时资源', () => {
   const config = JSON.parse(fs.readFileSync(path.join(root, 'claude-tauri/src-tauri/tauri.conf.json'), 'utf8'));
   const targets = Object.values(config.bundle.resources);
-  assert.ok(targets.includes('runtime/rootfs.tar.gz'));
   assert.ok(targets.includes('runtime/scripts/'));
   assert.ok(targets.includes('runtime/assets/'));
+  for (const [platform, required] of [
+    ['windows', ['bootstrap.tar.gz', 'boot.sh', 'system.squashfs', 'image.json']],
+    ['macos', ['kernel.tar.xz', 'initrd', 'system.squashfs', 'image-version', 'haven-vm']],
+  ]) {
+    const override = JSON.parse(fs.readFileSync(
+      path.join(root, `claude-tauri/src-tauri/tauri.${platform}.conf.json`), 'utf8'));
+    const directory = platform === 'windows' ? 'windows' : 'native';
+    const platformTargets = Object.values(override.bundle.resources);
+    for (const asset of required) {
+      assert.ok(platformTargets.includes(`runtime/${directory}/${asset}`), `${platform}: ${asset}`);
+    }
+  }
 });
 
 test('运行时 Shell 脚本语法正确', (t) => {
