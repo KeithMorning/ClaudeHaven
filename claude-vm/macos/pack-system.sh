@@ -14,6 +14,7 @@ boot=$(mktemp -d)
 trap 'rm -rf "$boot"' EXIT
 mkdir -p "$out" "$boot"/{bin,dev,proc,lower,state,newroot,modules}
 install -m 755 "$here/initramfs-init.sh" "$boot/init"
+install -D -m 644 "$here/state.py" "$root/usr/local/lib/haven/state.py"
 busybox=$(command -v busybox)
 install -m 755 "$busybox" "$boot/bin/busybox"
 while read -r library; do
@@ -32,10 +33,11 @@ while read -r type file _; do
     index=$((index + 1))
 done < <(modprobe --show-depends overlay)
 
-(cd "$boot" && find . -print0 | "$busybox" cpio -0 -o -H newc) | gzip -9 > "$out/initrd.tmp"
 tar -C "$(dirname "$kernel")" -cf - "$(basename "$kernel")" | xz "${xz_filter[@]}" --lzma2=preset=9e > "$out/kernel.tar.xz.tmp"
 rm -f "$out/system.squashfs.tmp"
 mksquashfs "$root" "$out/system.squashfs.tmp" -noappend -comp xz "${squashfs_filter[@]}" -b 1M -processors 4 -no-progress
+sha256sum "$out/system.squashfs.tmp" | cut -d ' ' -f 1 > "$boot/system-id"
+(cd "$boot" && find . -print0 | "$busybox" cpio -0 -o -H newc) | gzip -9 > "$out/initrd.tmp"
 for file in initrd kernel.tar.xz system.squashfs; do
     mv "$out/$file.tmp" "$out/$file"
 done

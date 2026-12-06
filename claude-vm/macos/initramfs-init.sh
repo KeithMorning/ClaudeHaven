@@ -31,8 +31,30 @@ else
 fi
 umount /lower/dev
 mount -t ext4 -o noatime /dev/vdb /state
-mkdir -p /state/upper /state/work
-mount -t overlay overlay -o lowerdir=/lower,upperdir=/state/upper,workdir=/state/work,index=off /newroot
+image_id=$(cat /system-id)
+case "$image_id" in *[!0-9a-f]*) exit 1 ;; esac
+[ "${#image_id}" -eq 64 ]
+mount --bind /state /lower/var/lib/haven-data
+chroot /lower /usr/bin/python3 /usr/local/lib/haven/state.py prepare "$image_id"
+umount /lower/var/lib/haven-data
+layer=/state/system/$image_id
+mkdir -p "$layer/upper" "$layer/work"
+mount -t overlay overlay -o "lowerdir=/lower,upperdir=$layer/upper,workdir=$layer/work,index=off" /newroot
+printf '%s\n' "$image_id" > /newroot/etc/haven-system-id
+
+data=/state/user-data
+rime=root/.local/share/fcitx5/rime
+for path in root/Documents root/.claude root/.config/google-chrome; do
+    mkdir -p "/newroot/$path"
+    mount --bind "$data/$path" "/newroot/$path"
+done
+mkdir -p "/newroot/$rime"
+for path in "$data/$rime/"*.userdb "$data/$rime/"*.userdb.txt "$data/$rime/custom_phrase.txt"; do
+    [ -e "$path" ] || continue
+    target=/newroot/$rime/${path##*/}
+    if [ -d "$path" ]; then mkdir -p "$target"; else touch "$target"; fi
+    mount --bind "$path" "$target"
+done
 mount --move /state /newroot/var/lib/haven-data
 mount --move /dev /newroot/dev
 mount --move /proc /newroot/proc

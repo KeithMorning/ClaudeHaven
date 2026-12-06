@@ -1473,7 +1473,18 @@ printf 'MAC_TOOLS_READY\n'
     }
 
     fn verify_guard(&mut self) -> Result<(), String> {
-        wait_for_guard()
+        wait_for_guard()?;
+        // A cleanup failure leaves the active environment usable and can be
+        // retried after the next successfully verified start.
+        if let Err(error) = guest_script(
+            r#"set -eu
+if [ -f /etc/haven-system-id ]; then
+    python3 /usr/local/lib/haven/state.py cleanup "$(cat /etc/haven-system-id)"
+fi"#,
+        ) {
+            eprintln!("macOS 旧系统层清理失败：{error}");
+        }
+        Ok(())
     }
     fn ensure_stopped_and_port_free(&mut self) -> Result<(), String> {
         if macos::running() { return Err("已有 Mac 环境正在运行，请先停止。".into()); }
